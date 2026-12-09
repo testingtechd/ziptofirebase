@@ -1,29 +1,34 @@
-# Zip to Firebase (service account key, no Google sign-in)
+# ZipLaunch: Firebase-hosted page + Render API
 
-Users upload a zip, a link name, and their own Firebase service account key. The site is published to
-`https://<link-name>.web.app` in their project. You need no Google Cloud project, OAuth client or billing.
+- `frontend/`  static page (Google sign-in via Firebase Authentication). Deploy to Firebase Hosting.
+- `server.js`, `package.json`  API. Deploy to Render (repo root). Receives the zip + the user's Google
+  token and publishes to the user's Firebase project through the Firebase Hosting REST API.
 
-## Run
+## 1. Firebase project for the website (free)
+1. console.firebase.google.com > create a project.
+2. Build > Authentication > Get started > Sign-in method > Google > Enable > Save.
+3. Project settings > Your apps > Web (</>) > register app. Copy the config values into
+   `frontend/index.html` (apiKey, authDomain, projectId, appId). `API_URL` is already set.
+4. Deploy the page:
+   ```
+   npm install -g firebase-tools
+   firebase login
+   cd frontend
+   firebase deploy --only hosting --project YOUR_PROJECT_ID
+   ```
+   If asked to create the default Hosting site, accept.
+
+## 2. Render API
+Push the repo ROOT files (server.js, package.json) to GitHub; Render redeploys.
+Delete the old `public/` folder if it is still in the repo.
+In Render > Environment add:
 ```
-npm install
-npm start      # http://localhost:3000
+ALLOWED_ORIGINS=https://YOUR_PROJECT_ID.web.app,https://YOUR_PROJECT_ID.firebaseapp.com
 ```
-Requires Node 18+.
+(Add your custom domain too, if you use one.)
 
-## How it works
-1. The key (JSON) is read in memory, exchanged for a short-lived access token, and never written to disk or stored.
-2. The zip is extracted safely into a temp folder (zip-slip and size checks), then deleted.
-3. The server calls the Firebase Hosting REST API: create site -> create version -> upload files ->
-   finalize -> release.
-
-## What users do
-Firebase console > Project settings > Service accounts > Generate new private key. The default
-Firebase Admin SDK account works. A custom account needs the Firebase Hosting Admin role.
-They can delete the key afterwards.
-
-## Before going public
-- Serve over HTTPS (keys travel in the upload).
-- Never log request bodies.
-- Tune the rate limit and size limits in server.js.
-- Run on a host with Node and a writable temp folder (Render, Cloud Run, a VPS), not static hosting.
-- Free Spark projects can't host certain executable file types and are limited to 36 sites each.
+## Notes
+- Users need Owner, Editor or Firebase Hosting Admin on the project they publish to.
+- Google access tokens last about an hour; users sign in again after that.
+- Render's free plan sleeps when idle; the page wakes it on load (up to a minute).
+- Requesting the `firebase` scope is sensitive: unverified-app warning / test-user limits may apply until Google verifies the app.

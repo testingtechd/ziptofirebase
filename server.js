@@ -1,8 +1,8 @@
+// API server (deploy on Render). The website itself lives in /frontend and is hosted on Firebase.
 const express = require("express");
 const multer = require("multer");
 const AdmZip = require("adm-zip");
 const rateLimit = require("express-rate-limit");
-const { GoogleAuth } = require("google-auth-library");
 const crypto = require("crypto");
 const zlib = require("zlib");
 const fs = require("fs");
@@ -10,22 +10,42 @@ const os = require("os");
 const path = require("path");
 
 const PORT = process.env.PORT || 3000;
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "").split(",").map((s) => s.trim()).filter(Boolean);
 const MAX_ZIP_MB = 50;
 const MAX_UNZIPPED_MB = 200;
 const HOSTING = "https://firebasehosting.googleapis.com/v1beta1";
+const FIREBASE_MGMT = "https://firebase.google.com/v1beta1".replace("firebase.google.com", "firebase.googleapis.com");
 
 const app = express();
 app.set("trust proxy", 1);
-app.use(express.static(path.join(__dirname, "public")));
 
-const upload = multer({
-  dest: os.tmpdir(),
-  limits: { fileSize: MAX_ZIP_MB * 1024 * 1024, fieldSize: 64 * 1024 },
+/* ---------- CORS (the website is on a different origin) ---------- */
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin && (ALLOWED_ORIGINS.length === 0 || ALLOWED_ORIGINS.includes(origin))) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+    res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  }
+  if (req.method === "OPTIONS") return res.sendStatus(204);
+  next();
 });
 
+app.get("/", (_req, res) => res.type("text").send("Zip to Firebase API is running."));
+app.get("/health", (_req, res) => res.json({ ok: true }));
+
+const upload = multer({ dest: os.tmpdir(), limits: { fileSize: MAX_ZIP_MB * 1024 * 1024 } });
 const userError = (m) => Object.assign(new Error(m), { status: 400 });
 
-/* ---------- Google API helper ---------- */
+/* ---------- The user's Google access token comes in a Bearer header ---------- */
+function requireToken(req, res, next) {
+  const m = /^Bearer (.+)$/.exec(req.headers.authorization || "");
+  if (!m) return res.status(401).json({ error: "Please sign in with Google." });
+  req.token = m[1];
+  next();
+}
+
 async function gapi(token, url, { method = "GET", body, raw, contentType } = {}) {
   const res = await fetch(url, {
     method,
@@ -47,22 +67,21 @@ async function gapi(token, url, { method = "GET", body, raw, contentType } = {})
   return data;
 }
 
-/* ---------- Service account key -> access token (in memory only) ---------- */
-async function tokenFromKey(keyText) {
-  let key;
-  try { key = JSON.parse(keyText); } catch { throw userError("The key file isn't valid JSON."); }
-  if (key.type !== "service_account" || !key.client_email || !key.private_key) {
-    throw userError("That isn't a service account key. Download one from Firebase console > Project settings > Service accounts.");
-  }
-  const auth = new GoogleAuth({ credentials: key, scopes: ["https://www.googleapis.com/auth/firebase"] });
+/* ---------- Project suggestions ---------- */
+app.get("/api/projects", requireToken, async (req, res) => {
   try {
-    const client = await auth.getClient();
-    const { token } = await client.getAccessToken();
-    return { token, keyProject: key.project_id };
+    const projects = [];
+    let pageToken = "";
+    do {
+      const data = await gapi(req.token, `${FIREBASE_MGMT}/projects?pageSize=100${pageToken ? `&pageToken=${pageToken}` : ""}`);
+      (data.results || []).forEach((p) => projects.push({ id: p.projectId, name: p.displayName }));
+      pageToken = data.nextPageToken || "";
+    } while (pageToken && projects.length < 500);
+    res.json({ projects });
   } catch {
-    throw userError("Google rejected this key. It may be deleted or disabled. Generate a new one.");
+    res.json({ projects: [] });
   }
-}
+});
 
 /* ---------- Zip handling ---------- */
 function extractZip(zipPath, destDir) {
@@ -104,7 +123,7 @@ async function ensureSite(token, projectId, siteId) {
   } catch (e) {
     if (e.status !== 409) throw e;
     try {
-      await gapi(token, `${HOSTING}/projects/${projectId}/sites/${siteId}`); // already in THIS project -> fine
+      await gapi(token, `${HOSTING}/projects/${projectId}/sites/${siteId}`);
     } catch {
       throw userError("That link name is already taken. Try a different one.");
     }
@@ -140,36 +159,42 @@ async function deploySite(token, projectId, siteId, root) {
 }
 
 /* ---------- Deploy endpoint ---------- */
-app.post("/api/deploy", rateLimit({ windowMs: 60 * 60 * 1000, max: 20 }), upload.single("zip"), async (req, res) => {
+const deployLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 20,
+  message: { error: "Too many publishes. Try again later." },
+});
+
+app.post("/api/deploy", deployLimiter, requireToken, upload.single("zip"), async (req, res) => {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "deploy-"));
   const zipPath = req.file && req.file.path;
   try {
+    const projectId = (req.body.projectId || "").trim();
     const linkName = (req.body.linkName || "").trim().toLowerCase();
-    let projectId = (req.body.projectId || "").trim();
     if (!req.file) throw userError("Upload a .zip file.");
-    if (!req.body.key) throw userError("Add your service account key file.");
+    if (!/^[a-z][a-z0-9-]{4,29}$/.test(projectId)) throw userError("Project ID must be 5–30 characters: lowercase letters, numbers, hyphens.");
     if (!/^[a-z][a-z0-9-]{4,29}$/.test(linkName)) throw userError("Link name must be 5–30 characters: lowercase letters, numbers, hyphens.");
-
-    const { token, keyProject } = await tokenFromKey(req.body.key);
-    projectId = projectId || keyProject;
-    if (!/^[a-z][a-z0-9-]{4,29}$/.test(projectId || "")) throw userError("Project ID must be 5–30 characters: lowercase letters, numbers, hyphens.");
 
     extractZip(zipPath, work);
     const root = findSiteRoot(work);
     if (!root) throw userError("No index.html found at the top level of your zip.");
 
-    res.json({ url: await deploySite(token, projectId, linkName, root) });
+    res.json({ url: await deploySite(req.token, projectId, linkName, root) });
   } catch (e) {
     let msg = e.message || "Publish failed.";
-    if (e.status === 403) msg = "This key doesn't have permission to publish to that project. Use the Firebase Admin SDK service account (or give the account the Firebase Hosting Admin role) and make sure the Firebase Hosting API is enabled. Details: " + e.message;
+    if (e.status === 401) msg = "Your Google session expired. Sign in again.";
+    else if (e.status === 403) msg = "Your Google account can't publish to this project. It needs the Owner, Editor or Firebase Hosting Admin role, and the Firebase Hosting API must be enabled. Details: " + e.message;
     else if (e.status === 404) msg = "Project not found. Check the project ID.";
-    else if (e.status === 401) msg = "Google rejected the key. Generate a new one.";
-    const status = e.status >= 400 && e.status < 600 ? e.status : 500;
-    res.status(status).json({ error: msg });
+    res.status(e.status >= 400 && e.status < 600 ? e.status : 500).json({ error: msg });
   } finally {
     if (zipPath) fs.rm(zipPath, { force: true }, () => {});
     fs.rm(work, { recursive: true, force: true }, () => {});
   }
 });
 
-app.listen(PORT, () => console.log(`Running on http://localhost:${PORT}`));
+app.use((err, _req, res, _next) => {
+  if (err && err.code === "LIMIT_FILE_SIZE") return res.status(413).json({ error: `Zip is larger than ${MAX_ZIP_MB} MB.` });
+  res.status(500).json({ error: "Upload failed." });
+});
+
+app.listen(PORT, () => console.log(`API running on port ${PORT}`));
